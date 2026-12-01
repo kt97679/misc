@@ -159,7 +159,9 @@ ZFS_SNAPSHOT_NAME=
 ZFS_SNAPSHOTS_CREATED=0
 ZFS_DATASETS=() # datasets to snapshot; empty means a plain live rsync
 SANOID_NAMES=() SANOID_EPOCHS=() # with SANOID_SNAPSHOTS: what to copy, oldest first
+SANOID_PARTIAL='' SANOID_MISSING=() SANOID_PARTIAL_OLDER=0 # and what can't be copied
 TREE_PATHS=()   # with ZFS: the trees to copy, parents before children
+TREE_DATASETS=() # the dataset each tree is copied from ('' if not ZFS)
 TREE_SOURCES=() # with ZFS: where each tree is read from
 # RETENTION, parsed and sorted by interval (seconds), shortest first.
 LABELS=() LABEL_INTERVALS=() LABEL_KEEP=()
@@ -753,7 +755,7 @@ plan_trees() {
     local -a paths=()
     declare -A datasets_seen=()
 
-    ZFS_DATASETS=() TREE_PATHS=() TREE_SOURCES=()
+    ZFS_DATASETS=() TREE_PATHS=() TREE_SOURCES=() TREE_DATASETS=()
     [[ $HOST == "$LOCAL_HOST" ]] || return 0
     read_mounts
     for top in /home /etc; do
@@ -769,10 +771,11 @@ plan_trees() {
         index=$(closest_container MOUNT_POINTS "$path") || die "cannot find the mount that holds $path"
         TREE_PATHS+=("$path")
         if ! zfs_dataset_mount "$index"; then
-            TREE_SOURCES+=("$path/")
+            TREE_SOURCES+=("$path/") TREE_DATASETS+=('')
             continue
         fi
         dataset=${MOUNT_SOURCES[index]}
+        TREE_DATASETS+=("$dataset")
         [[ -n ${datasets_seen[$dataset]:-} ]] || ZFS_DATASETS+=("$dataset")
         datasets_seen[$dataset]=1
         rel=${path#"${MOUNT_POINTS[index]%/}"}
@@ -780,7 +783,7 @@ plan_trees() {
     done
 
     if ((${#ZFS_DATASETS[@]} == 0)); then
-        TREE_PATHS=() TREE_SOURCES=()
+        TREE_PATHS=() TREE_SOURCES=() TREE_DATASETS=()
         return 0
     fi
     for path in "${TREE_PATHS[@]}"; do
@@ -911,11 +914,14 @@ destroy_zfs_snapshots() {
 # takes its hourly, daily and other snapshots of one moment under one timestamp
 # (autosnap_<date>_<time>_<label>), so each moment is copied once. Its time is the
 # newest creation time among the datasets, which sanoid snapshots one by one.
+# Moments newer than the newest backup that some dataset lacks can't be copied:
+# SANOID_PARTIAL is the newest such snapshot, SANOID_MISSING the datasets without
+# it, and SANOID_PARTIAL_OLDER the number of older such moments.
 list_sanoid_snapshots() {
-    local dataset output name creation moment newest=-1 i
-    declare -A name_count=() name_epoch=() moment_name=()
+    local dataset output name creation moment newest=-1 i best=''
+    declare -A name_count=() name_epoch=() moment_name=() on_dataset=() partial=()
 
-    SANOID_NAMES=() SANOID_EPOCHS=()
+    SANOID_NAMES=() SANOID_EPOCHS=() SANOID_PARTIAL='' SANOID_MISSING=() SANOID_PARTIAL_OLDER=0
     ((${#BACKUP_EPOCHS[@]} == 0)) || newest=${BACKUP_EPOCHS[-1]}
     for dataset in "${ZFS_DATASETS[@]}"; do
         output=$(zfs list -H -p -t snapshot -o name,creation -d 1 "$dataset") ||
@@ -925,16 +931,48 @@ list_sanoid_snapshots() {
             name=${name#"$dataset@"}
             [[ $creation =~ ^[0-9]+$ ]] || die "unexpected creation time of $dataset@$name: $creation"
             name_count[$name]=$((${name_count[$name]:-0} + 1))
+            on_dataset[$dataset@$name]=1
             ((creation <= ${name_epoch[$name]:-0})) || name_epoch[$name]=$creation
         done <<<"$output"
     done
     for name in "${!name_count[@]}"; do
-        ((${name_count[$name]} == ${#ZFS_DATASETS[@]} && ${name_epoch[$name]} > newest)) || continue
         # Names may only hold what plan_trees can put in a path safely.
         [[ $name =~ ^autosnap_[A-Za-z0-9_.:-]+$ ]] || continue
+        ((${name_epoch[$name]} > newest)) || continue
         moment=${name%_*}
+        if ((${name_count[$name]} < ${#ZFS_DATASETS[@]})); then
+            partial[$moment]=1
+            continue
+        fi
         [[ -z ${moment_name[$moment]:-} || $name < ${moment_name[$moment]} ]] && moment_name[$moment]=$name
     done
+    # A moment is lost only if none of its names is on every dataset. Of the newest
+    # such moment, the name on the most datasets shows best which datasets lack it.
+    for name in "${!name_count[@]}"; do
+        [[ $name =~ ^autosnap_[A-Za-z0-9_.:-]+$ ]] || continue
+        ((${name_epoch[$name]} > newest)) || continue
+        moment=${name%_*}
+        [[ -n ${partial[$moment]:-} && -z ${moment_name[$moment]:-} ]] || continue
+        if [[ -z $best ]] || [[ $moment > ${best%_*} ]]; then
+            best=$name
+        elif [[ $moment == "${best%_*}" ]]; then
+            if ((${name_count[$name]} > ${name_count[$best]})); then
+                best=$name
+            elif ((${name_count[$name]} == ${name_count[$best]})) && [[ $name < $best ]]; then
+                best=$name
+            fi
+        fi
+    done
+    if [[ $best ]]; then
+        SANOID_PARTIAL=$best
+        for dataset in "${ZFS_DATASETS[@]}"; do
+            [[ -n ${on_dataset[$dataset@$best]:-} ]] || SANOID_MISSING+=("$dataset")
+        done
+        for moment in "${!partial[@]}"; do
+            [[ -n ${moment_name[$moment]:-} || $moment == "${best%_*}" ]] ||
+                SANOID_PARTIAL_OLDER=$((SANOID_PARTIAL_OLDER + 1))
+        done
+    fi
     for moment in "${!moment_name[@]}"; do
         name=${moment_name[$moment]}
         for ((i = ${#SANOID_NAMES[@]}; i > 0; i--)); do
@@ -943,6 +981,30 @@ list_sanoid_snapshots() {
         done
         SANOID_NAMES[i]=$name SANOID_EPOCHS[i]=${name_epoch[$name]}
     done
+}
+
+# Prints datasets $@ with the backed-up paths each holds, as in
+# "gentoo/home (/home) and gentoo/storage (/home/storage)".
+describe_datasets() {
+    local dataset i paths out
+    local -a parts=()
+
+    for dataset; do
+        paths=''
+        for i in "${!TREE_PATHS[@]}"; do
+            [[ ${TREE_DATASETS[i]} == "$dataset" ]] && paths+=${paths:+, }${TREE_PATHS[i]}
+        done
+        parts+=("$dataset${paths:+ ($paths)}")
+    done
+    out=${parts[0]}
+    for ((i = 1; i < ${#parts[@]}; i++)); do
+        if ((i == ${#parts[@]} - 1)); then
+            out+=" and ${parts[i]}"
+        else
+            out+=", ${parts[i]}"
+        fi
+    done
+    printf '%s\n' "$out"
 }
 
 # --- Staging.
@@ -1266,6 +1328,26 @@ plan_trees
 ((${#ZFS_DATASETS[@]})) || die "SANOID_SNAPSHOTS needs /home or /etc on ZFS"
 command -v zfs >/dev/null || die "zfs is required to back up from ZFS snapshots"
 list_sanoid_snapshots
+usable=''
+if [[ $SANOID_PARTIAL ]]; then
+    # Older ones may lack other datasets, so only the newest one's are named.
+    which="sanoid snapshot @$SANOID_PARTIAL is missing on $(describe_datasets "${SANOID_MISSING[@]}"),"
+    which+=" so it can't be backed up"
+    case $SANOID_PARTIAL_OLDER in
+        0) ;;
+        1) which+=", nor can 1 older one" ;;
+        *) which+=", nor can $SANOID_PARTIAL_OLDER older ones" ;;
+    esac
+    if ((${#SANOID_NAMES[@]})) && [[ ${SANOID_NAMES[-1]%_*} > ${SANOID_PARTIAL%_*} ]]; then
+        # Sanoid's newest snapshot is complete, so whatever caused this is fixed.
+        echo "Skipping: $which"
+    else
+        usable='usable '
+        those='those datasets'
+        ((${#SANOID_MISSING[@]} > 1)) || those='that dataset'
+        warn "$which; have sanoid snapshot $those too, on the same schedule"
+    fi
+fi
 if ((${#SANOID_NAMES[@]})); then
     echo "Sanoid snapshots to copy: ${#SANOID_NAMES[@]}, @${SANOID_NAMES[0]} to @${SANOID_NAMES[-1]}"
 fi
@@ -1283,8 +1365,8 @@ done
 if ((BACKUP_NOW)); then
     make_backup
 elif ! newest=$(newest_backup) || ((RUN_STARTED - BACKUP_EPOCHS[-1] > 2 * LABEL_INTERVALS[0])); then
-    [[ ! $newest ]] || warn "no sanoid snapshot since ${newest##*/}; backing up the current state instead"
+    [[ ! $newest ]] || warn "no ${usable}sanoid snapshot since ${newest##*/}; backing up the current state instead"
     make_backup
 elif ((${#SANOID_NAMES[@]} == 0)); then
-    echo "Nothing to back up: no sanoid snapshot is newer than ${newest##*/}"
+    echo "Nothing to back up: no ${usable}sanoid snapshot is newer than ${newest##*/}"
 fi

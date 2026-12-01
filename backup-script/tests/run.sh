@@ -1275,8 +1275,142 @@ test_sanoid_snapshot_must_exist_on_every_dataset() {
     sanoid_snapshot autosnap_2026-07-02_11:00:00_hourly "$(at 2026-07-02_11:00:00)" testpool/USERDATA/user
     run_backup
     assert_eq "$RUN_STATUS" 0 || return
-    assert_contains "$RUN_OUTPUT" 'Nothing to back up: no sanoid snapshot is newer than 2026-07-02_10:00:00_hourly' || return
+    assert_contains "$RUN_OUTPUT" \
+        "Warning: sanoid snapshot @autosnap_2026-07-02_11:00:00_hourly is missing on testpool/ROOT/system (/etc, /home), so it can't be backed up; have sanoid snapshot that dataset too, on the same schedule" || return
+    assert_contains "$RUN_OUTPUT" 'Nothing to back up: no usable sanoid snapshot is newer than 2026-07-02_10:00:00_hourly' || return
     assert_not_exists "$TEST_STATE/rsync.count" || return
+}
+
+# A layout like fury's: /home and /home/storage are datasets of their own, which
+# sanoid doesn't snapshot.
+use_nested_home() {
+    cat >"$MOUNTINFO" <<'MOUNTS'
+22 1 0:21 / / rw,relatime shared:1 - zfs testpool/ROOT/default rw,xattr,posixacl
+30 22 0:30 / /home rw,relatime shared:10 - zfs testpool/home rw,xattr,posixacl
+31 30 0:31 / /home/storage rw,relatime shared:11 - zfs testpool/storage rw,xattr,posixacl
+32 30 0:32 / /home/kvt rw,relatime shared:12 - zfs testpool/home/kvt rw,xattr,posixacl
+33 22 0:33 / /var/tmp rw,relatime shared:13 - zfs testpool/scratch rw,xattr,posixacl
+MOUNTS
+}
+
+test_sanoid_names_the_datasets_it_lacks() {
+    use_sanoid
+    use_nested_home
+    subvolume_snapshot "$TEST_HOSTNAME" 2026-07-02_00:00:00_daily "$(at 2026-07-02_00:00:00)"
+    subvolume_snapshot "$TEST_HOSTNAME" 2026-07-02_10:30:00_hourly "$(at 2026-07-02_10:30:00)"
+    sanoid_snapshot autosnap_2026-07-02_11:00:00_hourly "$(at 2026-07-02_11:00:00)" testpool/ROOT/default testpool/home/kvt
+    run_backup
+    assert_eq "$RUN_STATUS" 0 || return
+    assert_contains "$RUN_OUTPUT" \
+        "Warning: sanoid snapshot @autosnap_2026-07-02_11:00:00_hourly is missing on testpool/home (/home) and testpool/storage (/home/storage), so it can't be backed up; have sanoid snapshot those datasets too, on the same schedule" || return
+    assert_contains "$RUN_OUTPUT" 'Nothing to back up: no usable sanoid snapshot is newer than 2026-07-02_10:30:00_hourly' || return
+    assert_not_exists "$TEST_STATE/rsync.count" || return
+    assert_eq "$(own_zfs_calls)" 0 || return
+    # The scratch dataset at /var/tmp isn't backed up, so it isn't needed.
+    assert_file_not_contains "$TEST_STATE/zfs.calls" 'testpool/scratch' || return
+}
+
+test_sanoid_falls_back_when_its_snapshots_are_unusable() {
+    local host_dir=$BACKUP_ROOT/$TEST_HOSTNAME snap=backup-script-$TEST_NOW hour
+
+    use_sanoid
+    use_nested_home
+    subvolume_snapshot "$TEST_HOSTNAME" 2026-07-02_00:00:00_daily "$(at 2026-07-02_00:00:00)"
+    subvolume_snapshot "$TEST_HOSTNAME" 2026-07-02_09:30:00_hourly "$(at 2026-07-02_09:30:00)"
+    for hour in 10 11; do
+        sanoid_snapshot "autosnap_2026-07-02_$hour:00:00_hourly" "$(at "2026-07-02_$hour:00:00")" \
+            testpool/ROOT/default testpool/home/kvt
+    done
+    run_backup
+    assert_eq "$RUN_STATUS" 0 || return
+    assert_contains "$RUN_OUTPUT" \
+        "Warning: sanoid snapshot @autosnap_2026-07-02_11:00:00_hourly is missing on testpool/home (/home) and testpool/storage (/home/storage), so it can't be backed up, nor can 1 older one; have sanoid snapshot those datasets too, on the same schedule" || return
+    assert_contains "$RUN_OUTPUT" \
+        'Warning: no usable sanoid snapshot since 2026-07-02_09:30:00_hourly; backing up the current state instead' || return
+    assert_exists "$host_dir/2026-07-02_12:00:00_hourly" || return
+    assert_file_contains "$TEST_STATE/zfs.calls" \
+        "snapshot testpool/ROOT/default@$snap testpool/home@$snap testpool/home/kvt@$snap testpool/storage@$snap" || return
+}
+
+test_sanoid_works_once_every_dataset_is_snapshotted() {
+    local host_dir=$BACKUP_ROOT/$TEST_HOSTNAME dataset
+
+    use_sanoid
+    use_nested_home
+    subvolume_snapshot "$TEST_HOSTNAME" 2026-07-02_00:00:00_daily "$(at 2026-07-02_00:00:00)"
+    subvolume_snapshot "$TEST_HOSTNAME" 2026-07-02_09:30:00_hourly "$(at 2026-07-02_09:30:00)"
+    # Before the fix: on two datasets. After: on all four.
+    sanoid_snapshot autosnap_2026-07-02_10:00:00_hourly "$(at 2026-07-02_10:00:00)" testpool/ROOT/default testpool/home/kvt
+    for dataset in testpool/ROOT/default testpool/home testpool/storage testpool/home/kvt; do
+        sanoid_snapshot autosnap_2026-07-02_11:00:00_hourly "$(at 2026-07-02_11:00:00)" "$dataset"
+    done
+    run_backup
+    assert_eq "$RUN_STATUS" 0 || return
+    # The snapshot from before the fix is reported, but sanoid needs no more changes.
+    assert_contains "$RUN_OUTPUT" \
+        "Skipping: sanoid snapshot @autosnap_2026-07-02_10:00:00_hourly is missing on testpool/home (/home) and testpool/storage (/home/storage), so it can't be backed up" || return
+    assert_not_contains "$RUN_OUTPUT" 'Warning' || return
+    assert_contains "$RUN_OUTPUT" 'Sanoid snapshots to copy: 1, @autosnap_2026-07-02_11:00:00_hourly' || return
+    assert_exists "$host_dir/2026-07-02_11:00:00_hourly" || return
+    assert_file_contains "$TEST_STATE/rsync.calls" \
+        "/home/storage/.zfs/snapshot/autosnap_2026-07-02_11:00:00_hourly/ $host_dir/.staging/home/storage/" || return
+    assert_eq "$(own_zfs_calls)" 0 || return
+}
+
+test_sanoid_switchover_after_adding_datasets() {
+    local host_dir=$BACKUP_ROOT/$TEST_HOSTNAME dataset label
+
+    use_sanoid
+    use_nested_home
+    subvolume_snapshot "$TEST_HOSTNAME" 2026-07-02_00:00:00_daily "$(at 2026-07-02_00:00:00)"
+    subvolume_snapshot "$TEST_HOSTNAME" 2026-07-02_09:30:00_hourly "$(at 2026-07-02_09:30:00)"
+    sanoid_snapshot autosnap_2026-07-02_10:00:00_hourly "$(at 2026-07-02_10:00:00)" testpool/ROOT/default testpool/home/kvt
+    for label in hourly daily weekly monthly; do
+        sanoid_snapshot "autosnap_2026-07-02_10:45:00_$label" "$(at 2026-07-02_10:45:00)" testpool/home testpool/storage
+    done
+    for dataset in testpool/ROOT/default testpool/home testpool/storage testpool/home/kvt; do
+        sanoid_snapshot autosnap_2026-07-02_11:00:00_hourly "$(at 2026-07-02_11:00:00)" "$dataset"
+    done
+    run_backup
+    assert_eq "$RUN_STATUS" 0 || return
+    assert_contains "$RUN_OUTPUT" \
+        "Skipping: sanoid snapshot @autosnap_2026-07-02_10:45:00_daily is missing on testpool/ROOT/default (/etc) and testpool/home/kvt (/home/kvt), so it can't be backed up, nor can 1 older one" || return
+    assert_not_contains "$RUN_OUTPUT" 'Warning' || return
+    assert_contains "$RUN_OUTPUT" 'Sanoid snapshots to copy: 1, @autosnap_2026-07-02_11:00:00_hourly' || return
+    assert_exists "$host_dir/2026-07-02_11:00:00_hourly" || return
+    assert_eq "$(own_zfs_calls)" 0 || return
+    # The next run has nothing left to report.
+    sanoid_snapshot autosnap_2026-07-02_11:30:00_hourly "$(at 2026-07-02_11:30:00)" \
+        testpool/ROOT/default testpool/home testpool/storage testpool/home/kvt
+    run_backup
+    assert_eq "$RUN_STATUS" 0 || return
+    assert_not_contains "$RUN_OUTPUT" 'Skipping' || return
+    assert_not_contains "$RUN_OUTPUT" 'Warning' || return
+    assert_exists "$host_dir/2026-07-02_11:30:00_hourly" || return
+}
+
+test_sanoid_daily_only_dataset_limits_backups_to_dailies() {
+    local host_dir=$BACKUP_ROOT/$TEST_HOSTNAME dataset hour
+
+    use_sanoid
+    use_nested_home
+    subvolume_snapshot "$TEST_HOSTNAME" 2026-06-30_00:00:00_daily "$(at 2026-06-30_00:00:00)"
+    subvolume_snapshot "$TEST_HOSTNAME" 2026-07-01_00:00:00_daily "$(at 2026-07-01_00:00:00)"
+    # Sanoid takes hourlies of three datasets, and dailies of all four.
+    for dataset in testpool/ROOT/default testpool/home testpool/storage testpool/home/kvt; do
+        sanoid_snapshot autosnap_2026-07-02_00:00:00_daily "$(at 2026-07-02_00:00:00)" "$dataset"
+    done
+    for hour in 00 10 11; do
+        sanoid_snapshot "autosnap_2026-07-02_$hour:00:00_hourly" "$(at "2026-07-02_$hour:00:00")" \
+            testpool/ROOT/default testpool/home testpool/home/kvt
+    done
+    run_backup
+    assert_eq "$RUN_STATUS" 0 || return
+    assert_contains "$RUN_OUTPUT" \
+        "Warning: sanoid snapshot @autosnap_2026-07-02_11:00:00_hourly is missing on testpool/storage (/home/storage), so it can't be backed up, nor can 1 older one; have sanoid snapshot that dataset too, on the same schedule" || return
+    assert_contains "$RUN_OUTPUT" 'Sanoid snapshots to copy: 1, @autosnap_2026-07-02_00:00:00_daily' || return
+    assert_exists "$host_dir/2026-07-02_00:00:00_daily" || return
+    assert_contains "$RUN_OUTPUT" 'no usable sanoid snapshot since 2026-07-02_00:00:00_daily' || return
 }
 
 test_sanoid_skips_what_retention_would_delete() {
@@ -2219,6 +2353,11 @@ run_test 'renamed settings are refused' test_renamed_settings_are_refused
 run_test 'sanoid snapshots are copied oldest first' test_sanoid_copies_new_snapshots_oldest_first
 run_test 'sanoid snapshots of one moment make one backup' test_sanoid_one_backup_per_moment
 run_test 'a sanoid snapshot must exist on every dataset' test_sanoid_snapshot_must_exist_on_every_dataset
+run_test 'the datasets sanoid lacks are named' test_sanoid_names_the_datasets_it_lacks
+run_test 'unusable sanoid snapshots: own snapshot when due' test_sanoid_falls_back_when_its_snapshots_are_unusable
+run_test 'sanoid works once every dataset is snapshotted' test_sanoid_works_once_every_dataset_is_snapshotted
+run_test 'a dataset with only dailies limits backups to them' test_sanoid_daily_only_dataset_limits_backups_to_dailies
+run_test 'switchover after datasets are added to sanoid' test_sanoid_switchover_after_adding_datasets
 run_test 'sanoid snapshots retention would delete are skipped' test_sanoid_skips_what_retention_would_delete
 run_test 'a gap is filled with the usual labels' test_sanoid_fills_a_gap_with_the_usual_labels
 run_test 'own snapshot when sanoid stalls' test_sanoid_falls_back_when_sanoid_stalls
