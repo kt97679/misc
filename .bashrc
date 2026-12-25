@@ -9,6 +9,7 @@ _SHELL=$SHELL
 [ -r /etc/skel/.bashrc ] && . <(grep -v "^HIST.*SIZE=" /etc/skel/.bashrc)
 SHELL=$_SHELL && unset _SHELL
 [ -d "$HOME/bin" ] && [[ ":$PATH:" != *":$HOME/bin:"* ]] && PATH="$HOME/bin:$PATH"
+[ -d "$HOME/.local/bin" ] && [[ ":$PATH:" != *":$HOME/.local/bin:"* ]] && PATH="$HOME/.local/bin:$PATH"
 
 HISTSIZE=$((1024 * 1024))
 HISTFILESIZE=$HISTSIZE
